@@ -1,0 +1,7 @@
+/target
+/dist
+**/*.rs.bk
+**/*_backup
+*.deb
+*.tar.gz
+.DS_Store

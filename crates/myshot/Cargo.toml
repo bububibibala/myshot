@@ -1,0 +1,12 @@
+[package]
+name = "myshot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+ksni = "0.2"
+myshot-core = { path = "../myshot-core" }
+serde_json = "1"
+x11rb = { version = "0.13", features = ["shm", "randr", "xfixes", "shape"] }
