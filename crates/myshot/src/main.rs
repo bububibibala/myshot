@@ -2,6 +2,7 @@ mod tray;
 mod x11_daemon;
 
 use clap::{Parser, Subcommand};
+use myshot_core::backend::{detect_backend, sync_gnome_custom_hotkey, SessionBackend};
 use myshot_core::config::AppConfig;
 use myshot_core::image_buf::write_temp_png;
 use myshot_core::ipc::{
@@ -14,7 +15,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -22,7 +23,7 @@ use tray::{spawn_tray, TrayAction, TrayHandle, TrayState};
 use x11_daemon::{spawn_x11_daemon, HotkeyAction, X11DaemonHandle};
 
 #[derive(Parser)]
-#[command(name = "myshot", about = "MyShot - Ubuntu 轻量级 Rust 截图工具")]
+#[command(name = "myshot", about = "MyShot - Ubuntu 轻量级 Rust 截图工具 (X11 / GNOME Wayland)")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
@@ -51,13 +52,43 @@ struct PinEntry {
 }
 
 struct DaemonCtx {
+    backend: SessionBackend,
     config: Mutex<AppConfig>,
     pins: Mutex<HashMap<String, PinEntry>>,
     capture_running: AtomicBool,
     settings_running: AtomicBool,
     should_quit: AtomicBool,
-    x11: X11DaemonHandle,
+    x11: Option<X11DaemonHandle>,
     tray: Mutex<Option<TrayHandle>>,
+}
+
+fn wl_set_clipboard_png(bytes: &[u8]) {
+    if let Ok(mut child) = Command::new("wl-copy")
+        .args(["--type", "image/png"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(bytes);
+        }
+        // wl-copy 会自动 fork 后台接管剪贴板，等待父进程返回即可
+        let _ = child.wait();
+    }
+}
+
+fn wl_get_clipboard_png() -> Option<Vec<u8>> {
+    let out = Command::new("wl-paste")
+        .args(["--no-newline", "--type", "image/png"])
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if out.status.success() && !out.stdout.is_empty() {
+        Some(out.stdout)
+    } else {
+        None
+    }
 }
 
 impl DaemonCtx {
@@ -122,8 +153,24 @@ impl DaemonCtx {
         }
     }
 
+    fn set_clipboard_png(&self, bytes: Vec<u8>) {
+        if let Some(ref x11) = self.x11 {
+            x11.set_clipboard_png(bytes);
+        } else {
+            wl_set_clipboard_png(&bytes);
+        }
+    }
+
+    fn get_clipboard_png(&self) -> Option<Vec<u8>> {
+        if let Some(ref x11) = self.x11 {
+            x11.get_clipboard_png(Duration::from_secs(2))
+        } else {
+            wl_get_clipboard_png()
+        }
+    }
+
     fn trigger_pin_clipboard(self: &Arc<Self>) {
-        let Some(png_bytes) = self.x11.get_clipboard_png(Duration::from_secs(2)) else {
+        let Some(png_bytes) = self.get_clipboard_png() else {
             eprintln!("[myshot] 剪贴板中没有可用的 PNG 图片");
             return;
         };
@@ -143,7 +190,11 @@ impl DaemonCtx {
     }
 
     fn open_save_dir(&self) {
-        let dir = self.config.lock().map(|c| c.storage.save_dir.clone()).unwrap_or_else(|_| PathBuf::from("."));
+        let dir = self
+            .config
+            .lock()
+            .map(|c| c.storage.save_dir.clone())
+            .unwrap_or_else(|_| PathBuf::from("."));
         let _ = fs::create_dir_all(&dir);
         if let Ok(child) = Command::new("xdg-open").arg(&dir).spawn() {
             Self::spawn_and_reap(child, None, false);
@@ -180,7 +231,6 @@ impl DaemonCtx {
         if entries.is_empty() {
             return;
         }
-        // None 表示智能切换：只要有任意穿透钉图，就全部恢复交互；否则全部进入穿透
         let next_state = match target_enable {
             Some(v) => v,
             None => !entries.iter().any(|(_, e)| e.passthrough),
@@ -208,8 +258,15 @@ impl DaemonCtx {
         let cfg = AppConfig::load();
         if let Ok(exe) = std::env::current_exe() {
             let _ = cfg.sync_autostart(&exe);
+            if self.backend == SessionBackend::GnomeWayland {
+                if let Err(e) = sync_gnome_custom_hotkey(&cfg.hotkeys.capture, &exe) {
+                    eprintln!("[myshot] 同步 GNOME Wayland 快捷键失败: {e}");
+                }
+            }
         }
-        self.x11.reload_hotkeys(cfg.clone());
+        if let Some(ref x11) = self.x11 {
+            x11.reload_hotkeys(cfg.clone());
+        }
         if let Ok(mut g) = self.config.lock() {
             *g = cfg;
         }
@@ -218,13 +275,14 @@ impl DaemonCtx {
 
     fn request_quit(&self) {
         self.should_quit.store(true, Ordering::SeqCst);
-        self.x11.shutdown();
+        if let Some(ref x11) = self.x11 {
+            x11.shutdown();
+        }
         if let Ok(guard) = self.tray.lock() {
             if let Some(ref tray) = *guard {
                 tray.shutdown();
             }
         }
-        // 唤醒 accept 循环
         if let Ok(sock) = daemon_socket_path() {
             let _ = UnixStream::connect(sock);
         }
@@ -267,13 +325,13 @@ fn handle_ipc_client(ctx: &Arc<DaemonCtx>, mut stream: UnixStream) {
         DaemonRequest::SetClipboardPng { file_path } => match fs::read(&file_path) {
             Ok(bytes) => {
                 let _ = fs::remove_file(&file_path);
-                ctx.x11.set_clipboard_png(bytes);
+                ctx.set_clipboard_png(bytes);
                 DaemonResponse::Ok
             }
             Err(e) => DaemonResponse::Error(format!("读取临时截图失败: {e}")),
         },
         DaemonRequest::GetClipboardPng => {
-            if let Some(bytes) = ctx.x11.get_clipboard_png(Duration::from_secs(2)) {
+            if let Some(bytes) = ctx.get_clipboard_png() {
                 match write_temp_png("clip_out", &bytes) {
                     Ok(p) => DaemonResponse::ClipboardPng { file_path: Some(p) },
                     Err(e) => DaemonResponse::Error(e.to_string()),
@@ -345,12 +403,12 @@ fn write_resp(stream: &mut UnixStream, resp: &DaemonResponse) -> Result<()> {
 }
 
 fn run_daemon() -> Result<()> {
-    // 单实例检测：如果守护进程已在运行则直接退出提示
     if send_daemon_request(&DaemonRequest::Ping).is_ok() {
         eprintln!("[myshot] 守护进程已在运行中。");
         return Ok(());
     }
 
+    let backend = detect_backend();
     let sock_path = daemon_socket_path()?;
     if sock_path.exists() {
         let _ = fs::remove_file(&sock_path);
@@ -360,20 +418,39 @@ fn run_daemon() -> Result<()> {
     let cfg = AppConfig::load();
     let _ = cfg.save();
 
-    // 延迟绑定上下文回调
     let ctx_slot: Arc<Mutex<Option<Arc<DaemonCtx>>>> = Arc::new(Mutex::new(None));
 
-    let ctx_for_hk = Arc::clone(&ctx_slot);
-    let x11_handle = spawn_x11_daemon(cfg.clone(), move |action| {
-        let maybe_ctx = ctx_for_hk.lock().ok().and_then(|g| g.clone());
-        if let Some(ctx) = maybe_ctx {
-            match action {
-                HotkeyAction::Capture => ctx.trigger_capture(),
-            }
+    let x11_handle = match backend {
+        SessionBackend::X11 => {
+            let ctx_for_hk = Arc::clone(&ctx_slot);
+            Some(spawn_x11_daemon(cfg.clone(), move |action| {
+                let maybe_ctx = ctx_for_hk.lock().ok().and_then(|g| g.clone());
+                if let Some(ctx) = maybe_ctx {
+                    match action {
+                        HotkeyAction::Capture => ctx.trigger_capture(),
+                    }
+                }
+            })?)
         }
-    })?;
+        SessionBackend::GnomeWayland => {
+            if let Ok(exe) = std::env::current_exe() {
+                if let Err(e) = sync_gnome_custom_hotkey(&cfg.hotkeys.capture, &exe) {
+                    eprintln!("[myshot] 同步 GNOME Wayland 快捷键失败: {e}");
+                }
+            }
+            // 若用户已安装辅助扩展但重登录后尚未处于启用状态，自动静默启用一次
+            if myshot_core::gnome_ext::is_installed() && !myshot_core::gnome_ext::is_helper_alive()
+            {
+                let _ = Command::new("gnome-extensions")
+                    .args(["enable", myshot_core::gnome_ext::EXTENSION_UUID])
+                    .output();
+            }
+            None
+        }
+    };
 
     let ctx = Arc::new(DaemonCtx {
+        backend,
         config: Mutex::new(cfg.clone()),
         pins: Mutex::new(HashMap::new()),
         capture_running: AtomicBool::new(false),
@@ -410,7 +487,11 @@ fn run_daemon() -> Result<()> {
         *g = Some(tray_handle);
     }
 
-    eprintln!("[myshot] 守护进程已启动 | 截图快捷键: {}", cfg.hotkeys.capture);
+    eprintln!(
+        "[myshot] 守护进程已启动 | 后端: {} | 截图快捷键: {}",
+        backend.display_name(),
+        cfg.hotkeys.capture
+    );
 
     for incoming in listener.incoming() {
         if ctx.should_quit.load(Ordering::SeqCst) {
@@ -432,7 +513,6 @@ fn main() {
         Commands::Daemon => run_daemon(),
         Commands::Capture => {
             if send_daemon_request(&DaemonRequest::TriggerCapture).is_err() {
-                // 守护进程未运行时也可直接独立运行一次截图
                 let ui_bin = DaemonCtx::ui_binary_path();
                 let _ = Command::new(ui_bin).arg("capture").status();
             }

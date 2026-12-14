@@ -151,21 +151,34 @@ impl AnnotationStack {
     }
 }
 
-/// 在当前 Cairo 坐标系（原点对应 base_img 的 (0,0)，1 单位 = 1 图像像素）上绘制全部标注
-pub fn draw_annotations(
+/// 在当前 Cairo 坐标系（原点对应选区左上角，1 单位 = 1 图像像素）上绘制全部标注
+pub fn draw_annotations(cr: &cairo::Context, base_img: &BgraImage, stack: &AnnotationStack) {
+    draw_annotations_with_offset(cr, base_img, 0, 0, stack);
+}
+
+/// 零拷贝绘制标注：直接读取全屏底图 `full_img` 上相对 `(origin_x, origin_y)` 偏移的像素（供马赛克使用）
+pub fn draw_annotations_with_offset(
     cr: &cairo::Context,
-    base_img: &BgraImage,
+    full_img: &BgraImage,
+    origin_x: i32,
+    origin_y: i32,
     stack: &AnnotationStack,
 ) {
     for item in &stack.items {
-        draw_single_item(cr, base_img, item);
+        draw_single_item(cr, full_img, origin_x, origin_y, item);
     }
     if let Some(ref active) = stack.active {
-        draw_single_item(cr, base_img, active);
+        draw_single_item(cr, full_img, origin_x, origin_y, active);
     }
 }
 
-fn draw_single_item(cr: &cairo::Context, base_img: &BgraImage, item: &AnnotationItem) {
+fn draw_single_item(
+    cr: &cairo::Context,
+    full_img: &BgraImage,
+    origin_x: i32,
+    origin_y: i32,
+    item: &AnnotationItem,
+) {
     let _ = cr.save();
     match item {
         AnnotationItem::Rect {
@@ -279,16 +292,16 @@ fn draw_single_item(cr: &cairo::Context, base_img: &BgraImage, item: &Annotation
             block_size,
         } => {
             let bs = (*block_size).max(4);
-            let w = base_img.width as i32;
-            let h = base_img.height as i32;
+            let max_w = (full_img.width as i32 - origin_x).max(1);
+            let max_h = (full_img.height as i32 - origin_y).max(1);
             let mut visited = std::collections::HashSet::<(i32, i32)>::new();
             let r = *brush_radius;
 
             for &(px, py) in points {
                 let bx0 = (((px - r).floor() as i32).max(0)) / bs;
-                let bx1 = (((px + r).ceil() as i32).min(w - 1)) / bs;
+                let bx1 = (((px + r).ceil() as i32).min(max_w - 1)) / bs;
                 let by0 = (((py - r).floor() as i32).max(0)) / bs;
-                let by1 = (((py + r).ceil() as i32).min(h - 1)) / bs;
+                let by1 = (((py + r).ceil() as i32).min(max_h - 1)) / bs;
 
                 for by in by0..=by1 {
                     for bx in bx0..=bx1 {
@@ -297,8 +310,8 @@ fn draw_single_item(cr: &cairo::Context, base_img: &BgraImage, item: &Annotation
                         }
                         let x0 = bx * bs;
                         let y0 = by * bs;
-                        let x1 = (x0 + bs).min(w);
-                        let y1 = (y0 + bs).min(h);
+                        let x1 = (x0 + bs).min(max_w);
+                        let y1 = (y0 + bs).min(max_h);
                         let cx = (x0 + x1) as f64 * 0.5;
                         let cy = (y0 + y1) as f64 * 0.5;
                         if (cx - px).hypot(cy - py) > r + (bs as f64) * 0.5 {
@@ -307,7 +320,9 @@ fn draw_single_item(cr: &cairo::Context, base_img: &BgraImage, item: &Annotation
                         let (mut sr, mut sg, mut sb, mut cnt) = (0u64, 0u64, 0u64, 0u64);
                         for yy in y0..y1 {
                             for xx in x0..x1 {
-                                if let Some((rr, gg, bb)) = base_img.pixel_rgb(xx, yy) {
+                                if let Some((rr, gg, bb)) =
+                                    full_img.pixel_rgb(origin_x + xx, origin_y + yy)
+                                {
                                     sr += rr as u64;
                                     sg += gg as u64;
                                     sb += bb as u64;

@@ -1,27 +1,50 @@
 use gtk::prelude::*;
+use myshot_core::backend::{detect_backend, sync_gnome_custom_hotkey, SessionBackend};
 use myshot_core::config::{keysym_to_key_name, AppConfig, HotkeySpec};
+use myshot_core::gnome_ext::{self, ExtensionStatus};
 use myshot_core::ipc::{send_daemon_request, DaemonRequest};
 use std::cell::RefCell;
 use std::rc::Rc;
 
-pub fn run_settings() {
+pub fn run_settings() -> bool {
+    let backend = detect_backend();
     let cfg = Rc::new(RefCell::new(AppConfig::load()));
     let recording = Rc::new(RefCell::new(false));
 
     let win = gtk::Window::new(gtk::WindowType::Toplevel);
     win.set_title("MyShot 设置与快捷键");
-    win.set_default_size(480, 380);
+    win.set_default_size(
+        500,
+        if backend == SessionBackend::GnomeWayland {
+            500
+        } else {
+            390
+        },
+    );
     win.set_position(gtk::WindowPosition::Center);
     win.set_resizable(false);
 
     let root = gtk::Box::new(gtk::Orientation::Vertical, 12);
-    root.set_margin_top(16);
-    root.set_margin_bottom(16);
+    root.set_margin_top(14);
+    root.set_margin_bottom(14);
     root.set_margin_start(18);
     root.set_margin_end(18);
 
-    // === 1. 全局截图快捷键录制区（仅保留唯一的启动截图快捷键） ===
-    let hk_frame = gtk::Frame::new(Some("启动截图快捷键（点击按钮后直接按下新组合键）"));
+    // 顶部运行后端提示
+    let env_lbl = gtk::Label::new(Some(&format!(
+        "当前运行会话: {}",
+        backend.display_name()
+    )));
+    env_lbl.set_xalign(0.0);
+    root.pack_start(&env_lbl, false, false, 0);
+
+    // === 1. 全局截图快捷键录制区 ===
+    let hk_title = if backend == SessionBackend::GnomeWayland {
+        "启动截图快捷键（自动同步至 GNOME 系统自定义快捷键）"
+    } else {
+        "启动截图快捷键（点击按钮后直接按下新组合键）"
+    };
+    let hk_frame = gtk::Frame::new(Some(hk_title));
     let hk_row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     hk_row.set_margin_top(10);
     hk_row.set_margin_bottom(10);
@@ -56,7 +79,6 @@ pub fn run_settings() {
         });
     }
 
-    // 窗口级按键录制捕获
     {
         let cfg_c = Rc::clone(&cfg);
         let rec_c = Rc::clone(&recording);
@@ -139,7 +161,7 @@ pub fn run_settings() {
     chk_mag.set_active(cfg.borrow().behavior.show_magnifier);
 
     let chk_phys = gtk::CheckButton::with_label(
-        "分数缩放环境下按物理屏幕分辨率等比导出（如 2560×1600，默认保留 2× 锐利原图）",
+        "X11 超采样环境下按物理屏幕分辨率等比导出（Wayland 已原生按物理分辨率截屏）",
     );
     chk_phys.set_active(cfg.borrow().behavior.export_at_physical_resolution);
 
@@ -170,6 +192,74 @@ pub fn run_settings() {
     sys_box.pack_start(&dir_row, false, false, 0);
     sys_box.pack_start(&chk_autostart, false, false, 0);
     sys_frame.add(&sys_box);
+
+    root.pack_start(&hk_frame, false, false, 0);
+    root.pack_start(&beh_frame, false, false, 0);
+    root.pack_start(&sys_frame, false, false, 0);
+
+    // === 4. GNOME Wayland 可选增强扩展与 ScreenCast 授权管理 ===
+    if backend == SessionBackend::GnomeWayland {
+        let wl_frame = gtk::Frame::new(Some("GNOME Wayland 可选辅助扩展（解锁窗口吸附与钉图置顶）"));
+        let wl_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        wl_box.set_margin_top(10);
+        wl_box.set_margin_bottom(10);
+        wl_box.set_margin_start(12);
+        wl_box.set_margin_end(12);
+
+        let status_text = |st: ExtensionStatus| match st {
+            ExtensionStatus::Active => {
+                "扩展状态: 已启用（智能窗口吸附、钉图自动置顶、滚动切焦点已就绪）"
+            }
+            ExtensionStatus::InstalledNeedsRelogin => {
+                "扩展状态: 已安装（请注销并重新登录 GNOME 会话一次以激活）"
+            }
+            ExtensionStatus::NotInstalled => {
+                "扩展状态: 未安装（当前为纯原生模式，可正常自由/全屏截屏、滚动与钉图）"
+            }
+        };
+
+        let ext_lbl = gtk::Label::new(Some(status_text(gnome_ext::current_status())));
+        ext_lbl.set_xalign(0.0);
+        ext_lbl.set_line_wrap(true);
+
+        let wl_btns = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let btn_install_ext = gtk::Button::with_label("安装并启用扩展");
+        let btn_uninstall_ext = gtk::Button::with_label("卸载扩展");
+        let btn_reset_token = gtk::Button::with_label("重置滚动屏幕共享授权");
+
+        {
+            let lbl_c = ext_lbl.clone();
+            btn_install_ext.connect_clicked(move |_| match gnome_ext::install_and_enable() {
+                Ok(st) => lbl_c.set_text(status_text(st)),
+                Err(e) => lbl_c.set_text(&format!("安装扩展失败: {e}")),
+            });
+        }
+        {
+            let lbl_c = ext_lbl.clone();
+            btn_uninstall_ext.connect_clicked(move |_| match gnome_ext::uninstall() {
+                Ok(()) => lbl_c.set_text(status_text(gnome_ext::current_status())),
+                Err(e) => lbl_c.set_text(&format!("卸载扩展失败: {e}")),
+            });
+        }
+        {
+            let cfg_c = Rc::clone(&cfg);
+            let lbl_c = ext_lbl.clone();
+            btn_reset_token.connect_clicked(move |_| {
+                cfg_c.borrow_mut().wayland_screencast_token = None;
+                let _ = cfg_c.borrow().save();
+                lbl_c.set_text("已重置滚动截图授权令牌，下次滚动截图将重新弹出系统选屏确认。");
+            });
+        }
+
+        wl_btns.pack_start(&btn_install_ext, false, false, 0);
+        wl_btns.pack_start(&btn_uninstall_ext, false, false, 0);
+        wl_btns.pack_end(&btn_reset_token, false, false, 0);
+
+        wl_box.pack_start(&ext_lbl, false, false, 0);
+        wl_box.pack_start(&wl_btns, false, false, 0);
+        wl_frame.add(&wl_box);
+        root.pack_start(&wl_frame, false, false, 0);
+    }
 
     // === 底部按钮栏 ===
     let status_lbl = gtk::Label::new(None);
@@ -221,6 +311,9 @@ pub fn run_settings() {
                     .map(|p| p.join("myshot"))
                     .unwrap_or(ui_exe);
                 let _ = c.sync_autostart(&daemon_exe);
+                if backend == SessionBackend::GnomeWayland {
+                    let _ = sync_gnome_custom_hotkey(&c.hotkeys.capture, &daemon_exe);
+                }
             }
             drop(c);
             let _ = send_daemon_request(&DaemonRequest::ReloadConfig);
@@ -233,9 +326,6 @@ pub fn run_settings() {
     bottom.pack_end(&btn_save, false, false, 0);
     bottom.pack_end(&btn_cancel, false, false, 0);
 
-    root.pack_start(&hk_frame, false, false, 0);
-    root.pack_start(&beh_frame, false, false, 0);
-    root.pack_start(&sys_frame, false, false, 0);
     root.pack_start(&status_lbl, false, false, 0);
     root.pack_end(&bottom, false, false, 0);
     win.add(&root);
@@ -245,4 +335,5 @@ pub fn run_settings() {
         glib::Propagation::Proceed
     });
     win.show_all();
+    true
 }

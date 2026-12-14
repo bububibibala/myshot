@@ -11,6 +11,8 @@ pub struct AppConfig {
     pub behavior: BehaviorConfig,
     pub storage: StorageConfig,
     pub autostart: bool,
+    /// GNOME Wayland Portal ScreenCast 持久化 restore_token（滚动截图免重复选屏）
+    pub wayland_screencast_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -81,6 +83,7 @@ impl Default for AppConfig {
             behavior: BehaviorConfig::default(),
             storage: StorageConfig::default(),
             autostart: false,
+            wayland_screencast_token: None,
         }
     }
 }
@@ -252,6 +255,35 @@ impl HotkeySpec {
         parts.push(keysym_to_key_name(self.keysym));
         parts.join("+")
     }
+
+    /// 转换为 GNOME gsettings 自定义快捷键格式（例如 Ctrl+Alt+A -> <Control><Alt>a）
+    pub fn to_gnome_accel(&self) -> String {
+        let mut out = String::new();
+        if self.ctrl {
+            out.push_str("<Control>");
+        }
+        if self.alt {
+            out.push_str("<Alt>");
+        }
+        if self.shift {
+            out.push_str("<Shift>");
+        }
+        if self.super_key {
+            out.push_str("<Super>");
+        }
+        let key = match self.keysym {
+            0x0061..=0x007a => ((self.keysym as u8) as char).to_string(),
+            0x0041..=0x005a => ((self.keysym as u8).to_ascii_lowercase() as char).to_string(),
+            0x0030..=0x0039 => ((self.keysym as u8) as char).to_string(),
+            0x002d => "minus".into(),
+            0x003d => "equal".into(),
+            0x0060 => "grave".into(),
+            0x0020 => "space".into(),
+            other => keysym_to_key_name(other),
+        };
+        out.push_str(&key);
+        out
+    }
 }
 
 pub fn parse_key_name_to_keysym(name: &str) -> Option<u32> {
@@ -369,6 +401,10 @@ mod tests {
         let prt = HotkeySpec::parse("Shift+Print").unwrap();
         assert_eq!(prt.keysym, 0xff61);
         assert_eq!(prt.format_canonical(), "Shift+Print");
+        assert_eq!(hk.to_gnome_accel(), "<Control><Alt>a");
+        assert_eq!(prt.to_gnome_accel(), "<Shift>Print");
+        let sup = HotkeySpec::parse("Super+Shift+S").unwrap();
+        assert_eq!(sup.to_gnome_accel(), "<Shift><Super>s");
     }
 
     #[test]

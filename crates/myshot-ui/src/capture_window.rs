@@ -1,19 +1,18 @@
 use crate::annotation::{
-    bake_annotations, draw_annotations, AnnotationItem, AnnotationStack, RgbaColor, ToolKind,
-    PRESET_COLORS,
+    bake_annotations, draw_annotations_with_offset, AnnotationItem, AnnotationStack, RgbaColor,
+    ToolKind, PRESET_COLORS,
 };
 use crate::ui_helpers::{
     apply_export_scaling, bgra_to_surface, copy_image_to_clipboard, copy_text_to_clipboard,
-    save_image_with_dialog, spawn_pin_process, spawn_scroll_process,
+    effective_display_scale, save_image_with_dialog, spawn_pin_process, spawn_scroll_process,
 };
 use gdk::EventMask;
 use gtk::prelude::*;
+use myshot_core::backend::{capture_desktop_snapshot, detect_backend, SessionBackend};
 use myshot_core::config::AppConfig;
 use myshot_core::geometry::{Rect, ResizeHandle};
 use myshot_core::image_buf::BgraImage;
-use myshot_core::x11_capture::{
-    capture_desktop_snapshot, resolve_smart_target, DesktopSnapshot, SmartTarget,
-};
+use myshot_core::x11_capture::{resolve_smart_target, DesktopSnapshot, SmartTarget};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Instant;
@@ -37,7 +36,9 @@ enum CapturePhase {
 struct CaptureState {
     cfg: AppConfig,
     snapshot: DesktopSnapshot,
-    scale_factor: f64,
+    /// 图像像素 / GTK 逻辑像素 的精确浮点比例（X11 150% 为 2.0，Wayland 150% 为 ~1.5023）
+    scale_x: f64,
+    scale_y: f64,
     phase: CapturePhase,
     smart_target: SmartTarget,
     selection: Rect,
@@ -57,13 +58,24 @@ struct CaptureState {
 }
 
 impl CaptureState {
+    fn ui_scale(&self) -> f64 {
+        ((self.scale_x + self.scale_y) * 0.5).max(0.5)
+    }
+
+    fn update_scales_from_alloc(&mut self, alloc_w: i32, alloc_h: i32) {
+        if alloc_w > 16 && alloc_h > 16 {
+            self.scale_x = self.snapshot.virtual_rect.w as f64 / alloc_w as f64;
+            self.scale_y = self.snapshot.virtual_rect.h as f64 / alloc_h as f64;
+        }
+    }
+
     fn edge_threshold_fb(&self) -> i32 {
-        ((self.cfg.behavior.edge_fullscreen_threshold_logical_px as f64) * self.scale_factor)
+        ((self.cfg.behavior.edge_fullscreen_threshold_logical_px as f64) * self.ui_scale())
             .round() as i32
     }
 
     fn drag_threshold_fb(&self) -> f64 {
-        (self.cfg.behavior.drag_threshold_logical_px as f64) * self.scale_factor
+        (self.cfg.behavior.drag_threshold_logical_px as f64) * self.ui_scale()
     }
 
     fn stroke_width_fb(&self) -> f64 {
@@ -72,7 +84,7 @@ impl CaptureState {
             1 => 4.0,
             _ => 6.8,
         };
-        base * self.scale_factor
+        base * self.ui_scale()
     }
 
     fn text_size_fb(&self) -> f64 {
@@ -81,7 +93,7 @@ impl CaptureState {
             1 => 20.0,
             _ => 28.0,
         };
-        base * self.scale_factor
+        base * self.ui_scale()
     }
 
     fn current_monitor(&self) -> Option<&myshot_core::x11_capture::MonitorInfo> {
@@ -116,14 +128,13 @@ impl CaptureState {
     }
 }
 
-pub fn run_capture() {
+pub fn run_capture() -> bool {
     let cfg = AppConfig::load();
     let snapshot = match capture_desktop_snapshot() {
         Ok(s) => s,
         Err(e) => {
             eprintln!("[myshot-ui] 抓屏失败: {e}");
-            gtk::main_quit();
-            return;
+            return false;
         }
     };
 
@@ -131,8 +142,7 @@ pub fn run_capture() {
         Some(s) => Rc::new(s),
         None => {
             eprintln!("[myshot-ui] 创建 Cairo 底图失败");
-            gtk::main_quit();
-            return;
+            return false;
         }
     };
 
@@ -151,16 +161,15 @@ pub fn run_capture() {
         }
     }
 
-    let scale_factor = window.scale_factor().max(1) as f64;
-    bg_surface.set_device_scale(scale_factor, scale_factor);
+    let init_scale = effective_display_scale(&window);
 
-    let logical_w = ((snapshot.virtual_rect.w as f64) / scale_factor).round() as i32;
-    let logical_h = ((snapshot.virtual_rect.h as f64) / scale_factor).round() as i32;
+    let logical_w = ((snapshot.virtual_rect.w as f64) / init_scale).round() as i32;
+    let logical_h = ((snapshot.virtual_rect.h as f64) / init_scale).round() as i32;
     window.set_default_size(logical_w, logical_h);
     window.move_(0, 0);
     window.fullscreen();
 
-    let edge_fb = ((cfg.behavior.edge_fullscreen_threshold_logical_px as f64) * scale_factor)
+    let edge_fb = ((cfg.behavior.edge_fullscreen_threshold_logical_px as f64) * init_scale)
         .round() as i32;
     let init_ptr = snapshot.pointer;
     let init_smart = resolve_smart_target(
@@ -175,7 +184,8 @@ pub fn run_capture() {
     let state = Rc::new(RefCell::new(CaptureState {
         cfg,
         snapshot,
-        scale_factor,
+        scale_x: init_scale,
+        scale_y: init_scale,
         phase: CapturePhase::SmartHover,
         smart_target: init_smart,
         selection: init_rect,
@@ -282,12 +292,13 @@ pub fn run_capture() {
                 subbar.hide();
                 return;
             }
-            let sf = st.scale_factor;
-            let sel_r = (st.selection.right() as f64 / sf).round() as i32;
-            let sel_t = (st.selection.y as f64 / sf).round() as i32;
-            let sel_b = (st.selection.bottom() as f64 / sf).round() as i32;
-            let scr_w = (st.snapshot.virtual_rect.w as f64 / sf).round() as i32;
-            let scr_h = (st.snapshot.virtual_rect.h as f64 / sf).round() as i32;
+            let sx = st.scale_x;
+            let sy = st.scale_y;
+            let sel_r = (st.selection.right() as f64 / sx).round() as i32;
+            let sel_t = (st.selection.y as f64 / sy).round() as i32;
+            let sel_b = (st.selection.bottom() as f64 / sy).round() as i32;
+            let scr_w = (st.snapshot.virtual_rect.w as f64 / sx).round() as i32;
+            let scr_h = (st.snapshot.virtual_rect.h as f64 / sy).round() as i32;
 
             toolbar.show_all();
             let (_, tb_nat) = toolbar.preferred_size();
@@ -450,13 +461,16 @@ pub fn run_capture() {
         let st_c = Rc::clone(&state);
         let win_c = window.clone();
         btn_scroll.connect_clicked(move |_| {
-            let sel = st_c.borrow().selection;
+            let (sel, vr) = {
+                let st = st_c.borrow();
+                (st.selection, st.snapshot.virtual_rect)
+            };
             win_c.hide();
-            // 立刻处理完隐藏与 X11 撤窗事件，避免遮罩蓝框残留到滚动截图首帧
+            // 立刻处理完隐藏与撤窗事件，避免遮罩蓝框残留到滚动截图首帧
             while gtk::events_pending() {
                 gtk::main_iteration();
             }
-            spawn_scroll_process(sel);
+            spawn_scroll_process(sel, vr.w, vr.h);
             gtk::main_quit();
         });
     }
@@ -475,11 +489,10 @@ pub fn run_capture() {
             commit_txt();
             let (img, lx, ly) = {
                 let st = st_c.borrow();
-                let sf = st.scale_factor;
                 (
                     st.build_final_crop(),
-                    (st.selection.x as f64 / sf).round() as i32,
-                    (st.selection.y as f64 / sf).round() as i32,
+                    (st.selection.x as f64 / st.scale_x).round() as i32,
+                    (st.selection.y as f64 / st.scale_y).round() as i32,
                 )
             };
             win_c.hide();
@@ -606,23 +619,81 @@ pub fn run_capture() {
         });
     }
 
-    // === 绘制核心（全部在 X11 帧缓冲坐标系下 1:1 渲染，零偏移） ===
+    // === 预渲染 1:1 窗口物理后备缓冲对齐底图缓存（彻底消除每帧鼠标移动时的 CPU 缩放卷积卡顿） ===
+    struct CachedBg {
+        alloc_w: i32,
+        alloc_h: i32,
+        gdk_scale: i32,
+        surface: cairo::ImageSurface,
+    }
+    let cached_bg: Rc<RefCell<Option<CachedBg>>> = Rc::new(RefCell::new(None));
+
+    // === 绘制核心（1:1 预缓存底图零开销直贴 + 零拷贝矢量标注，满帧流畅） ===
     {
         let state = Rc::clone(&state);
         let bg_surface = Rc::clone(&bg_surface);
+        let cached_bg = Rc::clone(&cached_bg);
         drawing_area.connect_draw(move |da, cr| {
+            let alloc = da.allocation();
+            let aw = alloc.width().max(1);
+            let ah = alloc.height().max(1);
+            let gdk_scale = da.scale_factor().max(1);
+            {
+                let mut st_mut = state.borrow_mut();
+                st_mut.update_scales_from_alloc(aw, ah);
+            }
             let st = state.borrow();
-            let sf = da.scale_factor().max(1) as f64;
+            let sx = st.scale_x;
+            let sy = st.scale_y;
+            let sf = st.ui_scale();
             let vw = st.snapshot.virtual_rect.w as f64;
             let vh = st.snapshot.virtual_rect.h as f64;
 
-            // 1. 1:1 渲染冻结原图
-            let _ = cr.set_source_surface(&*bg_surface, 0.0, 0.0);
-            let _ = cr.paint();
+            // 1. 懒生成并复用与窗口物理缓冲 1:1 像素对齐的预缩放底图（仅首帧或窗口尺寸变化时生成一次）
+            {
+                let mut cache_guard = cached_bg.borrow_mut();
+                let need_rebuild = cache_guard.as_ref().map_or(true, |c| {
+                    c.alloc_w != aw || c.alloc_h != ah || c.gdk_scale != gdk_scale
+                });
+                if need_rebuild {
+                    let target_w = aw * gdk_scale;
+                    let target_h = ah * gdk_scale;
+                    if let Ok(surf) =
+                        cairo::ImageSurface::create(cairo::Format::ARgb32, target_w, target_h)
+                    {
+                        if let Ok(tmp_cr) = cairo::Context::new(&surf) {
+                            tmp_cr.scale(target_w as f64 / vw, target_h as f64 / vh);
+                            let _ = tmp_cr.set_source_surface(&*bg_surface, 0.0, 0.0);
+                            tmp_cr.source().set_filter(cairo::Filter::Bilinear);
+                            let _ = tmp_cr.paint();
+                        }
+                        surf.set_device_scale(gdk_scale as f64, gdk_scale as f64);
+                        *cache_guard = Some(CachedBg {
+                            alloc_w: aw,
+                            alloc_h: ah,
+                            gdk_scale,
+                            surface: surf,
+                        });
+                    }
+                }
+                if let Some(ref c) = *cache_guard {
+                    // 纯 1:1 memcpy 级直贴，零 CPU 重采样开销
+                    let _ = cr.set_source_surface(&c.surface, 0.0, 0.0);
+                    cr.source().set_filter(cairo::Filter::Fast);
+                    let _ = cr.paint();
+                } else {
+                    let _ = cr.save();
+                    cr.scale(1.0 / sx, 1.0 / sy);
+                    let _ = cr.set_source_surface(&*bg_surface, 0.0, 0.0);
+                    cr.source().set_filter(cairo::Filter::Fast);
+                    let _ = cr.paint();
+                    let _ = cr.restore();
+                }
+            }
 
-            // 切换到帧缓冲物理像素坐标空间绘制所有叠加元素
+            // 2. 切换到截图像素坐标空间绘制所有轻量矢量覆盖层
             let _ = cr.save();
-            cr.scale(1.0 / sf, 1.0 / sf);
+            cr.scale(1.0 / sx, 1.0 / sy);
 
             let active_rect = match st.phase {
                 CapturePhase::SmartHover => st.smart_target.rect(),
@@ -633,7 +704,7 @@ pub fn run_capture() {
             let is_fullscreen_smart = matches!(st.phase, CapturePhase::SmartHover)
                 && matches!(st.smart_target, SmartTarget::FullScreen { .. });
 
-            // 2. 全屏暗色遮罩，挖空当前选区（100% 原亮度透出）
+            // 全屏暗色遮罩，挖空当前选区（100% 原亮度透出）
             let _ = cr.save();
             cr.set_fill_rule(cairo::FillRule::EvenOdd);
             cr.rectangle(0.0, 0.0, vw, vh);
@@ -647,7 +718,7 @@ pub fn run_capture() {
             let _ = cr.fill();
             let _ = cr.restore();
 
-            // 3. 在锁定选区内绘制矢量标注
+            // 3. 在锁定选区内零拷贝绘制矢量标注
             if st.phase == CapturePhase::Locked && !st.annotations.is_empty() {
                 let _ = cr.save();
                 cr.rectangle(
@@ -658,8 +729,13 @@ pub fn run_capture() {
                 );
                 cr.clip();
                 cr.translate(active_rect.x as f64, active_rect.y as f64);
-                let crop_ref = st.snapshot.image.crop(active_rect);
-                draw_annotations(cr, &crop_ref, &st.annotations);
+                draw_annotations_with_offset(
+                    cr,
+                    &st.snapshot.image,
+                    active_rect.x,
+                    active_rect.y,
+                    &st.annotations,
+                );
                 let _ = cr.restore();
             }
 
@@ -688,10 +764,19 @@ pub fn run_capture() {
                 let _ = cr.stroke();
 
                 // 顶部居中醒目横幅标识
-                let banner_text = format!(
-                    "● 全屏截屏模式 · {}×{}  |  单击锁定 · 拖动自由框选 · Esc取消",
-                    active_rect.w, active_rect.h
-                );
+                let banner_text = if detect_backend() == SessionBackend::GnomeWayland
+                    && st.snapshot.windows.is_empty()
+                {
+                    format!(
+                        "● 全屏截屏 · {}×{}  |  单击全屏 · 拖动自由框选（托盘设置安装 GNOME 扩展可解锁自动识窗）",
+                        active_rect.w, active_rect.h
+                    )
+                } else {
+                    format!(
+                        "● 全屏截屏模式 · {}×{}  |  单击锁定 · 拖动自由框选 · Esc取消",
+                        active_rect.w, active_rect.h
+                    )
+                };
                 draw_pill_badge(
                     cr,
                     rx + rw * 0.5,
@@ -852,15 +937,18 @@ pub fn run_capture() {
         let da_c = drawing_area.clone();
         let repos = reposition_toolbars.clone();
         drawing_area.connect_motion_notify_event(move |da, ev| {
-            let sf = da.scale_factor().max(1) as f64;
+            let alloc = da.allocation();
             let (lx, ly) = ev.position();
-            let fx = (lx * sf).round() as i32;
-            let fy = (ly * sf).round() as i32;
 
             let mut need_repos = false;
             {
                 let mut st = state.borrow_mut();
-                st.scale_factor = sf;
+                st.update_scales_from_alloc(alloc.width(), alloc.height());
+                let sx = st.scale_x;
+                let sy = st.scale_y;
+                let sf = st.ui_scale();
+                let fx = (lx * sx).round() as i32;
+                let fy = (ly * sy).round() as i32;
                 st.mouse_fb = (fx, fy);
 
                 match st.phase {
@@ -955,10 +1043,15 @@ pub fn run_capture() {
         let commit_txt = commit_text_entry.clone();
 
         drawing_area.connect_button_press_event(move |da, ev| {
-            let sf = da.scale_factor().max(1) as f64;
+            let alloc = da.allocation();
             let (lx, ly) = ev.position();
-            let fx = (lx * sf).round() as i32;
-            let fy = (ly * sf).round() as i32;
+            let (fx, fy, sf) = {
+                let mut st = state.borrow_mut();
+                st.update_scales_from_alloc(alloc.width(), alloc.height());
+                let fx = (lx * st.scale_x).round() as i32;
+                let fy = (ly * st.scale_y).round() as i32;
+                (fx, fy, st.ui_scale())
+            };
             let btn = ev.button();
 
             // 右键：锁定态回退至智能预选态；预选态直接退出截图（经典 QQ 体验）
@@ -1020,7 +1113,6 @@ pub fn run_capture() {
             let mut show_text_at: Option<(i32, i32)> = None;
             {
                 let mut st = state.borrow_mut();
-                st.scale_factor = sf;
                 st.mouse_fb = (fx, fy);
 
                 match st.phase {
@@ -1314,6 +1406,7 @@ pub fn run_capture() {
     text_entry.hide();
     window.present();
     drawing_area.grab_focus();
+    true
 }
 
 /// 绘制圆角胶囊文字标签（帧缓冲坐标系）

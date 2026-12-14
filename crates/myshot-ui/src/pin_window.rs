@@ -3,16 +3,18 @@ use crate::annotation::{
     PRESET_COLORS,
 };
 use crate::ui_helpers::{
-    bgra_to_surface, copy_image_to_clipboard, get_window_xid, save_image_with_dialog,
+    bgra_to_surface, copy_image_to_clipboard, effective_display_scale, save_image_with_dialog,
+    set_gtk_window_passthrough,
 };
 use gdk::EventMask;
 use gtk::prelude::*;
+use myshot_core::backend::{detect_backend, SessionBackend};
 use myshot_core::config::AppConfig;
+use myshot_core::gnome_ext;
 use myshot_core::image_buf::BgraImage;
 use myshot_core::ipc::{
     pin_socket_path, send_daemon_request, DaemonRequest, PinControlMsg,
 };
-use myshot_core::x11_capture::set_window_input_passthrough;
 use std::cell::RefCell;
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -92,13 +94,12 @@ pub fn run_pin(
     init_x: Option<i32>,
     init_y: Option<i32>,
     delete_source: bool,
-) {
+) -> bool {
     let image = match BgraImage::load_png(&image_path) {
         Ok(img) => img,
         Err(e) => {
             eprintln!("[myshot-ui] 加载钉图图像失败 ({}): {e}", image_path.display());
-            gtk::main_quit();
-            return;
+            return false;
         }
     };
     if delete_source {
@@ -108,8 +109,7 @@ pub fn run_pin(
     let surface = match bgra_to_surface(&image) {
         Some(s) => s,
         None => {
-            gtk::main_quit();
-            return;
+            return false;
         }
     };
 
@@ -126,8 +126,10 @@ pub fn run_pin(
         Err(_) => PathBuf::from(format!("/tmp/myshot_pin_{pin_id}.sock")),
     };
 
+    let backend = detect_backend();
+    let unique_title = format!("MyShot Pin #{pin_id}");
     let window = gtk::Window::new(gtk::WindowType::Toplevel);
-    window.set_title("MyShot Pin");
+    window.set_title(&unique_title);
     window.set_decorated(false);
     window.set_keep_above(true);
     window.set_skip_taskbar_hint(true);
@@ -140,11 +142,16 @@ pub fn run_pin(
         }
     }
 
-    let sf = window.scale_factor().max(1) as f64;
+    let sf = effective_display_scale(&window);
     let init_w = ((image.width as f64) / sf).round().max(48.0) as i32;
     let init_h = ((image.height as f64) / sf).round().max(48.0) as i32;
     window.set_default_size(init_w, init_h);
-    if let (Some(x), Some(y)) = (init_x, init_y) {
+    if backend == SessionBackend::GnomeWayland {
+        // 若安装了 GNOME 辅助扩展，提前注册置顶与原地坐标提示，窗口创建瞬间即自动 make_above + 定位
+        let hx = init_x.unwrap_or(-1);
+        let hy = init_y.unwrap_or(-1);
+        gnome_ext::set_pin_hint(&unique_title, hx, hy);
+    } else if let (Some(x), Some(y)) = (init_x, init_y) {
         window.move_(x, y);
     } else {
         window.set_position(gtk::WindowPosition::Center);
@@ -379,9 +386,7 @@ pub fn run_pin(
                 }
                 pid_str = st.pin_id.clone();
             }
-            if let Some(xid) = get_window_xid(&win_c) {
-                let _ = set_window_input_passthrough(xid, enabled);
-            }
+            set_gtk_window_passthrough(&win_c, enabled);
             let _ = send_daemon_request(&DaemonRequest::UpdatePinPassThrough {
                 pin_id: pid_str,
                 enabled,
@@ -463,7 +468,7 @@ pub fn run_pin(
             let _ = cr.save();
             cr.scale(sx, sy);
             let _ = cr.set_source_surface(&st.surface, 0.0, 0.0);
-            cr.source().set_filter(cairo::Filter::Best);
+            cr.source().set_filter(cairo::Filter::Bilinear);
             let _ = cr.paint();
             draw_annotations(cr, &st.image, &st.annotations);
             let _ = cr.restore();
@@ -741,6 +746,12 @@ pub fn run_pin(
                     quit_c();
                     return glib::Propagation::Stop;
                 }
+                if detect_backend() == SessionBackend::GnomeWayland {
+                    // Wayland 原生由合成器驱动窗口拖拽，丝滑跟手且无需绝对坐标权限
+                    let (rx, ry) = ev.root();
+                    win_c.begin_move_drag(1, rx.round() as i32, ry.round() as i32, ev.time());
+                    return glib::Propagation::Stop;
+                }
                 let (wx, wy) = win_c.position();
                 let mut st = st_c.borrow_mut();
                 st.dragging_win = true;
@@ -962,4 +973,5 @@ pub fn run_pin(
 
     window.show_all();
     text_entry.hide();
+    true
 }

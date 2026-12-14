@@ -828,7 +828,7 @@ dependencies = [
 
 [[package]]
 name = "myshot"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap 4.6.10",
  "ksni",
@@ -839,9 +839,10 @@ dependencies = [
 
 [[package]]
 name = "myshot-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
+ "dbus",
  "directories",
  "libc",
  "png",
@@ -854,7 +855,7 @@ dependencies = [
 
 [[package]]
 name = "myshot-ui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cairo-rs",
  "clap 4.6.10",

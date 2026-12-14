@@ -1,9 +1,10 @@
 use gtk::glib::translate::ToGlibPtr;
 use gtk::prelude::*;
+use myshot_core::backend::{detect_backend, wayland_primary_scale, SessionBackend};
 use myshot_core::config::AppConfig;
 use myshot_core::image_buf::{write_temp_png, BgraImage};
 use myshot_core::ipc::{send_daemon_request, DaemonRequest};
-use myshot_core::x11_capture::MonitorInfo;
+use myshot_core::x11_capture::{set_window_input_passthrough, MonitorInfo};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -11,8 +12,21 @@ extern "C" {
     fn gdk_x11_window_get_xid(window: *mut gdk::ffi::GdkWindow) -> u32;
 }
 
-/// 获取 GTK 窗口底层对应的 X11 Window XID（用于 XFixes 鼠标点击穿透）
+/// 获取当前显示器精确缩放比（Wayland 150% 下返回 Mutter 浮点 ~1.5023，X11 下返回 GDK 整数 scale_factor）
+pub fn effective_display_scale(window: &gtk::Window) -> f64 {
+    if let Some(s) = wayland_primary_scale() {
+        if s > 0.1 {
+            return s;
+        }
+    }
+    window.scale_factor().max(1) as f64
+}
+
+/// 获取 GTK 窗口底层对应的 X11 Window XID（仅在 X11 会话下安全调用，Wayland 下直接返回 None）
 pub fn get_window_xid(window: &gtk::Window) -> Option<u32> {
+    if detect_backend() != SessionBackend::X11 {
+        return None;
+    }
     let gdk_win = window.window()?;
     let ptr: *mut gdk::ffi::GdkWindow = gdk_win.to_glib_none().0;
     if ptr.is_null() {
@@ -23,6 +37,34 @@ pub fn get_window_xid(window: &gtk::Window) -> Option<u32> {
         None
     } else {
         Some(xid)
+    }
+}
+
+/// 跨 X11 / Wayland 统一设置窗口鼠标点击穿透（X11 走 XFixes，Wayland 走原生 input_shape_combine_region）
+pub fn set_gtk_window_passthrough(window: &gtk::Window, enabled: bool) {
+    match detect_backend() {
+        SessionBackend::X11 => {
+            if let Some(xid) = get_window_xid(window) {
+                let _ = set_window_input_passthrough(xid, enabled);
+            }
+        }
+        SessionBackend::GnomeWayland => {
+            if let Some(gdk_win) = window.window() {
+                if enabled {
+                    let empty = cairo::Region::create();
+                    gdk_win.input_shape_combine_region(&empty, 0, 0);
+                } else {
+                    let (w, h) = window.size();
+                    let full = cairo::Region::create_rectangle(&cairo::RectangleInt::new(
+                        0,
+                        0,
+                        w.max(1) * 4,
+                        h.max(1) * 4,
+                    ));
+                    gdk_win.input_shape_combine_region(&full, 0, 0);
+                }
+            }
+        }
     }
 }
 
@@ -59,8 +101,8 @@ pub fn apply_export_scaling(
     img
 }
 
-/// 复制图片到剪贴板：优先交给常驻守护进程托管（退出后不丢剪贴板，支持 INCR 大图）；
-/// 守护进程未运行时自动回退到 xclip 保底。
+/// 复制图片到剪贴板：优先交给常驻守护进程托管；
+/// 守护进程未运行时按当前会话后端自动回退到 wl-copy（Wayland）或 xclip（X11）。
 pub fn copy_image_to_clipboard(img: &BgraImage) {
     let Ok(png_bytes) = img.encode_png() else {
         eprintln!("[myshot-ui] PNG 编码失败");
@@ -74,16 +116,34 @@ pub fn copy_image_to_clipboard(img: &BgraImage) {
         {
             return;
         }
-        // 守护进程未运行，回退使用 xclip
-        if let Ok(mut child) = Command::new("xclip")
-            .args(["-selection", "clipboard", "-t", "image/png", "-i"])
-            .arg(&tmp_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            let _ = child.wait();
+        match detect_backend() {
+            SessionBackend::GnomeWayland => {
+                if let Ok(mut child) = Command::new("wl-copy")
+                    .args(["--type", "image/png"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        use std::io::Write;
+                        let _ = stdin.write_all(&png_bytes);
+                    }
+                    let _ = child.wait();
+                }
+            }
+            SessionBackend::X11 => {
+                if let Ok(mut child) = Command::new("xclip")
+                    .args(["-selection", "clipboard", "-t", "image/png", "-i"])
+                    .arg(&tmp_path)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    let _ = child.wait();
+                }
+            }
         }
         let _ = std::fs::remove_file(&tmp_path);
     }
@@ -91,13 +151,27 @@ pub fn copy_image_to_clipboard(img: &BgraImage) {
 
 /// 复制纯文本（如放大镜取色 HEX 值）到剪贴板
 pub fn copy_text_to_clipboard(text: &str) {
+    if detect_backend() == SessionBackend::GnomeWayland {
+        if let Ok(mut child) = Command::new("wl-copy")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                use std::io::Write;
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            let _ = child.wait();
+            return;
+        }
+    }
     let display = gdk::Display::default();
     if let Some(disp) = display {
         let cb = gtk::Clipboard::for_display(&disp, &gdk::SELECTION_CLIPBOARD);
         cb.set_text(text);
         cb.store();
     }
-    // 兼顾窗口立刻退出场景，通过 xclip 持久化纯文本
     if let Ok(mut child) = Command::new("xclip")
         .args(["-selection", "clipboard"])
         .stdin(Stdio::piped())
@@ -179,7 +253,7 @@ pub fn spawn_pin_process(img: &BgraImage, logical_x: Option<i32>, logical_y: Opt
 }
 
 /// 派生独立的 myshot-ui scroll 进程执行纯手动纵向滚动截图
-pub fn spawn_scroll_process(rect: myshot_core::geometry::Rect) {
+pub fn spawn_scroll_process(rect: myshot_core::geometry::Rect, screen_w: u32, screen_h: u32) {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("myshot-ui"));
     let _ = Command::new(exe)
         .arg("scroll")
@@ -191,6 +265,10 @@ pub fn spawn_scroll_process(rect: myshot_core::geometry::Rect) {
         .arg(rect.w.to_string())
         .arg("--h")
         .arg(rect.h.to_string())
+        .arg("--screen-w")
+        .arg(screen_w.to_string())
+        .arg("--screen-h")
+        .arg(screen_h.to_string())
         .spawn();
 }
 

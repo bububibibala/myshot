@@ -41,6 +41,10 @@ enum UiCommand {
         w: u32,
         #[arg(long)]
         h: u32,
+        #[arg(long, default_value_t = 0)]
+        screen_w: u32,
+        #[arg(long, default_value_t = 0)]
+        screen_h: u32,
     },
     /// 打开快捷键与设置窗口
     Settings,
@@ -55,7 +59,7 @@ fn main() {
 
     ui_helpers::install_global_css();
 
-    match cli.command {
+    let should_run_loop = match cli.command {
         UiCommand::Capture => capture_window::run_capture(),
         UiCommand::Pin {
             image,
@@ -63,11 +67,24 @@ fn main() {
             y,
             delete_source,
         } => pin_window::run_pin(image, x, y, delete_source),
-        UiCommand::Scroll { x, y, w, h } => {
-            scroll_window::run_scroll(myshot_core::geometry::Rect::new(x, y, w, h))
-        }
+        UiCommand::Scroll {
+            x,
+            y,
+            w,
+            h,
+            screen_w,
+            screen_h,
+        } => scroll_window::run_scroll(
+            myshot_core::geometry::Rect::new(x, y, w, h),
+            screen_w,
+            screen_h,
+        ),
         UiCommand::Settings => settings_window::run_settings(),
-    }
+    };
 
-    gtk::main();
+    if should_run_loop {
+        gtk::main();
+    } else {
+        std::process::exit(1);
+    }
 }

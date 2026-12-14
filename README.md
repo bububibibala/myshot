@@ -1,9 +1,9 @@
 # MyShot
 
-面向 **Ubuntu (X11 / GNOME)** 的极简、低内存 Rust 截图工具，交互体验对标 Windows QQ 截图，完整适配 HiDPI 与分数缩放（如 `2560×1600 @ 150%`）。
+面向 **Ubuntu (X11 & GNOME Wayland)** 的极简、低内存 Rust 截图工具，交互体验对标 Windows QQ 截图，完整适配 HiDPI 与分数缩放（如 `2560×1600 @ 150%`）。
 
 ![Rust](https://img.shields.io/badge/Rust-2021-orange)
-![Platform](https://img.shields.io/badge/Ubuntu-24.04%20X11-E95420)
+![Platform](https://img.shields.io/badge/Ubuntu-X11%20%7C%20GNOME%20Wayland-E95420)
 ![Memory](https://img.shields.io/badge/Daemon%20RSS-~5%20MB-brightgreen)
 ![License](https://img.shields.io/badge/License-MIT-blue)
 
@@ -29,7 +29,24 @@
   - 无边框始终置顶、原地 1:1 视觉尺寸（适配分数缩放不放大）、多图并存、左键拖拽移动、滚轮缩放、`Ctrl+滚轮` 调节透明度、顺时针旋转 90°、全工作区显示。
   - 支持 **X11 点击穿透模式**（鼠标点击穿透至下方窗口，通过顶栏托盘菜单一键恢复）以及 **钉图内二次矢量标注**。
 - **HiDPI 分数缩放原生适配**
-  - 完整区分硬件面板（如 `2560×1600`）、X11 2× 超采样帧缓冲（如 `3408×2130`）与 GTK 逻辑坐标系，选区零偏移、截屏 1:1 清晰；支持在设置中按需开启「按显示器物理分辨率等比导出」。
+  - 完整适配 X11 超采样（如 `3408×2130`）与 GNOME Wayland 原生分数缩放（如 `2560×1600 @ 150%`），通过实时浮点映射保证选区零偏移、截屏 1:1 清晰；X11 下支持在设置中按需开启「按显示器物理分辨率等比导出」。
+
+---
+
+## X11 与 GNOME Wayland 兼容说明
+
+MyShot 在启动时自动识别 `XDG_SESSION_TYPE` / `WAYLAND_DISPLAY`，无需手动配置即可在 X11 与 GNOME 46 Wayland 之间切换：
+
+| 功能 | Ubuntu X11 | GNOME Wayland（纯原生） | GNOME Wayland + 内置可选扩展 |
+| --- | --- | --- | --- |
+| 自定义全局快捷键 | ✅ XGrabKey | ✅ 自动同步 `gsettings` | ✅ 自动同步 `gsettings` |
+| 全屏冻结 / 自由框选 / 标注 / 中文输入 | ✅ | ✅ Portal 静默抓屏（首次授权） | ✅ |
+| 持久化剪贴板（关闭不丢） | ✅ 原生 X11 INCR | ✅ `wl-copy` / `wl-paste` | ✅ `wl-copy` / `wl-paste` |
+| 手动纵向滚动截图 | ✅ MIT-SHM | ✅ Portal ScreenCast + PipeWire | ✅ 自动切回后方窗口焦点 |
+| 鼠标悬停智能吸附窗口 | ✅ | 降级为全屏 / 自由框选 | ✅ **完整解锁** |
+| 钉图拖拽 / 缩放 / 透明度 / 穿透 / 二次标注 | ✅ | ✅ 原生支持 | ✅ **解锁自动置顶与原地弹出** |
+
+> 在 GNOME Wayland 会话下，打开托盘菜单 → **「快捷键与设置...」** → 点击 **「安装并启用扩展」**（`myshot-helper@myshot`，仅 ~85 行 JS）并重新登录 GNOME 会话一次，即可完整解锁智能窗口吸附、钉图自动置顶与滚动自动切焦点。
 
 ---
 
@@ -37,10 +54,10 @@
 
 ### 方式一：下载 `.deb` 安装包（推荐，Ubuntu 24.04 x86_64）
 
-前往本仓库的 [Releases](https://github.com/bububibibala/myshot/releases) 页面下载 `myshot_0.1.0_amd64.deb`：
+前往本仓库的 [Releases](https://github.com/bububibibala/myshot/releases) 页面下载对应版本的 `.deb` 安装包：
 
 ```bash
-sudo apt install ./myshot_0.1.0_amd64.deb
+sudo apt install ./myshot_0.2.0_amd64.deb
 ```
 
 安装完成后可从系统应用菜单启动 **MyShot**，或在终端后台运行：
@@ -117,11 +134,11 @@ cargo build --release --workspace
 ```text
 myshot/
 ├── crates/
-│   ├── myshot-core/     # 无 GUI 核心库：X11 MIT-SHM 抓屏、窗口探测、滚动拼接引擎、配置与 IPC
-│   ├── myshot/          # 极简常驻守护进程（零 GTK 依赖）：全局快捷键、托盘、剪贴板托管与子进程调度
+│   ├── myshot-core/     # 无 GUI 核心库：X11/Wayland 双后端抓屏、Mutter 缩放探测、滚动拼接、GNOME 扩展管理与 IPC
+│   ├── myshot/          # 极简常驻守护进程（零 GTK 依赖）：X11/gsettings 快捷键、托盘、剪贴板托管与子进程调度
 │   └── myshot-ui/       # 按需 GUI 执行器（GTK3/Cairo/Pango）：截屏遮罩、矢量标注、滚动截图、钉图与设置窗
 ├── assets/              # 应用 SVG 图标
-└── packaging/           # 一键构建 .deb / .tar.gz 发布包脚本
+└── packaging/           # 一键构建 .deb / .tar.gz 脚本与可选 GNOME 46 辅助扩展
 ```
 
 配置文件路径：`~/.config/myshot/config.toml`

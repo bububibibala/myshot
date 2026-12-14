@@ -1,0 +1,12 @@
+{
+  "uuid": "myshot-helper@myshot",
+  "name": "MyShot Wayland Helper",
+  "description": "Lightweight read-only window geometry, pin always-on-top, and scroll focus helper for MyShot on GNOME Wayland.",
+  "shell-version": [
+    "45",
+    "46",
+    "47"
+  ],
+  "version": 1,
+  "url": "https://github.com/bububibibala/myshot"
+}

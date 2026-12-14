@@ -1,8 +1,11 @@
+pub mod backend;
 pub mod config;
 pub mod geometry;
+pub mod gnome_ext;
 pub mod image_buf;
 pub mod ipc;
 pub mod stitch;
+pub mod wayland_capture;
 pub mod x11_capture;
 
 use thiserror::Error;

@@ -51,10 +51,11 @@ Priority: optional
 Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_SIZE}
 Depends: libc6, libdbus-1-3, libgtk-3-0t64 | libgtk-3-0, libcairo2, libpango-1.0-0, libpangocairo-1.0-0
-Recommends: xclip
+Recommends: xclip, wl-clipboard, gstreamer1.0-pipewire, gstreamer1.0-tools
 Maintainer: MyShot Contributors
-Description: Lightweight Ubuntu X11 screenshot tool written in Rust
+Description: Lightweight Ubuntu X11 & GNOME Wayland screenshot tool written in Rust
  MyShot is a fast, low-memory screenshot utility inspired by QQ Screenshot.
+ Supports both X11 and Ubuntu GNOME Wayland with automatic session detection.
  Features include smart window/fullscreen detection, freeform capture,
  full annotation toolbar (with CJK text input), manual vertical scrolling
  capture with sticky bar removal, and always-on-top pinned screenshots
